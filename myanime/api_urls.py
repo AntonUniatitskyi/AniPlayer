@@ -1,0 +1,28 @@
+from django.urls import path, include
+from rest_framework.routers import DefaultRouter
+from rest_framework_simplejwt.views import TokenObtainPairView, TokenRefreshView
+
+
+from . import views
+
+app_name = 'api'
+
+router = DefaultRouter()
+router.register('anime', views.AnimeTitleViewSet, basename='anime-api')
+router.register('library', views.UserLibraryViewSet, basename='user-library-api')
+
+urlpatterns = [
+    path('', include(router.urls)),
+    path('auth/register/', views.register_view, name='register'),
+    path('auth/login/', TokenObtainPairView.as_view(), name='token_obtain_pair'),
+    path('auth/refresh/', TokenRefreshView.as_view(), name='token_refresh'),
+    path('profile/', views.profile_view, name='profile'),
+    path('history/', views.history_view, name='history'),
+    path('save-progress/', views.save_progress, name='save_progress'),
+    path('subscribe/', views.toggle_subscription, name='toggle_subscription'),
+    path('subscriptions/', views.my_subscriptions, name='my_subscriptions'),
+    path('stream/<slug:slug>/', views.kodik_link, name='kodik_link'),
+    path('translations/<slug:slug>/', views.kodik_translations, name='kodik_translations'),
+    path('wrapped/', views.wrapped_data_api, name='wrapped'),
+    path('anime/<slug:slug>/user-data/', views.anime_user_data, name='anime_user_data'),
+]

@@ -9,7 +9,7 @@ autobahn==25.12.2
 Automat==25.4.16
 beautifulsoup4==4.14.3
 cbor2==5.8.0
-certifi==2025.11.12
+certifi==2026.2.25
 cffi==2.0.0
 channels==4.3.2
 channels_redis==4.3.0
@@ -20,11 +20,14 @@ daphne==4.2.1
 diff-match-patch==20241021
 Django==6.0
 django-apscheduler==0.7.0
+django-cors-headers==4.9.0
 django-import-export==4.3.14
 django-log-viewer==1.1.8
 django-stubs==5.2.8
 django-stubs-ext==5.2.8
 django-unfold==0.75.0
+djangorestframework==3.17.1
+djangorestframework_simplejwt==5.5.1
 frozenlist==1.8.0
 hyperlink==21.0.0
 idna==3.11
@@ -35,12 +38,12 @@ multidict==6.7.0
 packaging==25.0
 pillow==12.0.0
 propcache==0.4.1
-psycopg2==2.9.11
 psycopg2-binary==2.9.11
 py-ubjson==0.16.1
 pyasn1==0.6.1
 pyasn1_modules==0.4.2
 pycparser==2.23
+PyJWT==2.13.0
 pyOpenSSL==25.3.0
 pyTelegramBotAPI==4.29.1
 python-decouple==3.8

@@ -1,55 +1,26 @@
 import json
 
 from django.contrib.auth.decorators import login_required
-from django.contrib.auth.forms import UserCreationForm
 from django.db.models import Q, Count, Sum
-from django.http import JsonResponse
-from django.shortcuts import render, redirect, get_object_or_404
-from django.urls import reverse_lazy
-from django.views.decorators.http import require_POST, require_GET
-from django.views.generic import CreateView, DetailView, ListView
+from django.shortcuts import redirect, get_object_or_404
 from django.contrib import messages
 import requests
 from django.core.cache import cache
-from .forms import ProfileUpdateForm, UserUpdateForm
 from decouple import config
 from django.db.models import Count
-from django.contrib.auth.mixins import LoginRequiredMixin
 from django.db.models.functions import ExtractHour
 from anime_parsers_ru import KodikParser
-
 from .models import AnimeTitle, Episode, EpisodeHistory, UserAnimeList, Profile, Subscription, WatchLog
+from rest_framework import viewsets
+from rest_framework.pagination import PageNumberPagination
+from rest_framework.permissions import IsAuthenticated, AllowAny
+from rest_framework.decorators import api_view, permission_classes
+from rest_framework.response import Response
+from rest_framework import status
+from .serializers import AnimeTitleListSerializer, AnimeTitleDetailSerializer, UserAnimeListSerializer, \
+    ProfileSerializer, EpisodeHistorySerializer, RegisterSerializer
 
 # Create your views here.
-
-@login_required
-@require_POST
-def toggle_subscription(request):
-    data = json.loads(request.body)
-    anime_slug = data.get('anime_slug')
-    user_profile = getattr(request.user, 'profile', None)
-
-    if not user_profile or not user_profile.telegram_id:
-        return JsonResponse({
-            'status': 'error',
-            'message': 'Сначала привяжите Telegram в настройках!'
-        }, status=400)
-
-    try:
-        anime = AnimeTitle.objects.get(code=anime_slug)
-        sub, created = Subscription.objects.get_or_create(user=request.user, anime=anime)
-
-        if not created:
-            sub.delete()
-            return JsonResponse({'status': 'unsubscribed'})
-        else:
-            send_subscription_confirmation(user_profile.telegram_id, anime)
-
-            return JsonResponse({'status': 'subscribed'})
-
-    except AnimeTitle.DoesNotExist:
-        return JsonResponse({'status': 'error', 'message': 'Аниме не найдено'}, status=404)
-
 def send_subscription_confirmation(chat_id, anime):
     token = config('TG_BOT_TOKEN')
     url = f"https://api.telegram.org/bot{token}/sendMessage"
@@ -86,268 +57,6 @@ def send_subscription_confirmation(chat_id, anime):
     except Exception as e:
         print(f"Ошибка отправки подтверждения: {e}")
 
-def search_anime_api(request):
-    query = request.GET.get('q', '')
-    if len(query) < 2:
-        return JsonResponse({'results': []})
-
-    results = AnimeTitle.objects.filter(name_ru__icontains=query)[:5]
-
-    data = []
-    for anime in results:
-        data.append({
-            'name': anime.name_ru,
-            'poster': anime.poster_path,
-            'slug': anime.code
-        })
-
-    return JsonResponse({'results': data})
-
-
-class AnimeTitleListView(ListView):
-    model = AnimeTitle
-    template_name = "anime_list.html"
-    context_object_name = 'anime_list'
-    ordering = ['-updated_at']
-    paginate_by = 20
-
-    def get_queryset(self):
-        queryset = super().get_queryset()
-        query = self.request.GET.get('q')
-
-        if query:
-            queryset = queryset.filter(
-                Q(name_ru__icontains=query) |
-                Q(name_en__icontains=query)
-            )
-
-        return queryset
-
-    def get_context_data(self, **kwargs):
-        context = super().get_context_data(**kwargs)
-
-        # Если пользователь залогинен - достаем его историю
-        context['slider_anime'] = AnimeTitle.objects.filter(
-            poster_path__isnull=False
-        ).exclude(poster_path='').order_by('-updated_at')[:5]
-        if self.request.user.is_authenticated:
-            raw_history = EpisodeHistory.objects.filter(
-                user=self.request.user
-            ).select_related('episode__anime').order_by('-updated_at')[:50]
-
-            unique_history = []
-            seen_anime_ids = set()
-
-            for item in raw_history:
-                anime = item.episode.anime
-
-                if anime.id not in seen_anime_ids:
-                    unique_history.append(item)
-                    seen_anime_ids.add(anime.id)
-
-                if len(unique_history) == 5:
-                    break
-            context['history'] = unique_history
-        return context
-
-
-class AnimeTitleDetailView(DetailView):
-    model = AnimeTitle
-    template_name = "anime_detail.html"
-    context_object_name = 'anime'
-    slug_url_kwarg = 'slug'
-    slug_field = 'code'
-
-    def get_context_data(self, **kwargs):
-        context = super().get_context_data(**kwargs)
-        anime = self.object
-        has_local_episodes = anime.episodes.exists()
-        has_shikimori_id = anime.shikimori_id is not None
-        # Берем жанры текущего аниме
-        anime_genres = anime.genres.all()
-        franchise_releases = []
-        if anime.franchise:
-            # Берем все тайтлы этой франшизы, сортируем по полю franchise_order или году
-            franchise_releases = anime.franchise.releases.all().order_by('franchise_order', 'updated_at')
-
-
-        # Ищем совпадения
-        similar_anime = AnimeTitle.objects.filter(genres__in=anime_genres)\
-            .exclude(id=anime.id)\
-            .annotate(same_genres=Count('genres'))\
-            .order_by('-same_genres', '-updated_at')\
-            .distinct()[:6]
-
-        context['show_player'] = has_local_episodes or has_shikimori_id
-        context['franchise_releases'] = franchise_releases
-        context['similar_anime'] = similar_anime
-        context['last_episode_id'] = None
-        context['last_timestamp'] = 0
-        context['is_subscribed'] = False
-        if self.request.user.is_authenticated:
-            context['is_subscribed'] = Subscription.objects.filter(
-                user=self.request.user,
-                anime=self.object
-            ).exists()
-
-        if self.request.user.is_authenticated:
-            try:
-                user_list = UserAnimeList.objects.get(
-                    user=self.request.user,
-                    anime=self.object
-                )
-                context['user_status'] = user_list.status
-            except UserAnimeList.DoesNotExist:
-                context['user_status'] = None
-
-            try:
-                from .models import EpisodeHistory
-
-                last_history = EpisodeHistory.objects.filter(
-                    user=self.request.user,
-                    episode__anime=self.object
-                ).select_related('episode').order_by('-updated_at').first()
-
-                if last_history:
-                    context['last_episode_id'] = last_history.episode.id
-                    context['last_timestamp'] = last_history.timestamp
-            except Exception as e:
-                print(f"Error fetching history: {e}")
-        return context
-
-
-class RegisterView(CreateView):
-    form_class = UserCreationForm
-    template_name = 'registration/register.html'
-    success_url = reverse_lazy('login')
-
-
-@login_required
-@require_POST
-def update_status(request):
-    try:
-        data = json.loads(request.body)
-        anime_code = data.get('anime_slug')
-        status = data.get('status')
-
-        anime = AnimeTitle.objects.get(code=anime_code)
-
-        if not status or status == 'none':
-            UserAnimeList.objects.filter(
-                user=request.user, anime=anime).delete()
-            return JsonResponse({'status': 'removed'})
-        UserAnimeList.objects.update_or_create(
-            user=request.user,
-            anime=anime,
-            defaults={'status': status}
-        )
-        return JsonResponse({'status': 'updated', 'new_status': status})
-
-    except Exception as e:
-        return JsonResponse({'status': 'error', 'message': str(e)}, status=400)
-
-
-class UserLibraryView(LoginRequiredMixin, ListView):
-    template_name = 'library.html'
-    context_object_name = 'library_items'
-
-    def get_queryset(self):
-        if not self.request.user.is_authenticated:
-            return UserAnimeList.objects.none()
-        return UserAnimeList.objects.filter(user=self.request.user).select_related('anime')
-
-    def get_context_data(self, **kwargs):
-        context = super().get_context_data(**kwargs)
-        items = self.get_queryset()
-        context['watching'] = items.filter(status='watching')
-        context['planned'] = items.filter(status='planned')
-        context['completed'] = items.filter(status='completed')
-        context['dropped'] = items.filter(status='dropped')
-
-        from_anime_code = self.request.GET.get('from_anime')
-        if from_anime_code:
-            try:
-                context['prev_anime'] = AnimeTitle.objects.get(
-                    code=from_anime_code)
-            except AnimeTitle.DoesNotExist:
-                pass
-
-        return context
-
-
-@login_required
-def save_progress(request):
-    if request.method == 'POST':
-        try:
-            data = json.loads(request.body)
-            episode_id = data.get('episode_id')
-            current_time = data.get('time')  # Время с плеера
-
-            if not episode_id or current_time is None:
-                return JsonResponse({'status': 'error', 'message': 'Missing data'}, status=400)
-
-            episode = Episode.objects.select_related('anime').get(id=episode_id)
-
-            # 1. Сначала просто ищем запись в истории
-            history, created = EpisodeHistory.objects.get_or_create(
-                user=request.user,
-                episode=episode,
-                defaults={'timestamp': current_time}
-            )
-
-            if not created:
-                # 2. Если запись была, считаем разницу между "сейчас" и "тем что в базе"
-                last_time = history.timestamp
-                diff = current_time - last_time
-
-                # 3. Логируем просмотр, только если разница положительная и небольшая
-                # (чтобы не засчитывать перемотку или если вкладка была долго открыта)
-                if 0 < diff < 300:
-                    WatchLog.objects.create(
-                        user=request.user,
-                        anime=episode.anime,
-                        episode_number=episode.ordinal,
-                        seconds_watched=diff
-                    )
-
-                # 4. Обновляем время в истории
-                history.timestamp = current_time
-                history.save()
-
-            return JsonResponse({'status': 'ok'})
-        except Episode.DoesNotExist:
-            return JsonResponse({'status': 'error', 'message': 'Episode not found'}, status=404)
-        except Exception as e:
-            return JsonResponse({'status': 'error', 'message': str(e)}, status=500)
-
-    return JsonResponse({'status': 'error', 'message': 'Invalid method'}, status=405)
-
-@login_required
-def settings_view(request):
-    profile, created = Profile.objects.get_or_create(user=request.user)
-
-    if request.method == 'POST':
-        u_form = UserUpdateForm(request.POST, instance=request.user)
-        p_form = ProfileUpdateForm(request.POST, request.FILES, instance=profile)
-
-        if u_form.is_valid() and p_form.is_valid():
-            u_form.save()
-            p_form.save()
-            messages.success(request, 'Настройки успешно сохранены!')
-            return redirect('settings')
-        else:
-            messages.error(request, 'Ошибка при сохранении. Проверьте консоль.')
-    else:
-        u_form = UserUpdateForm(instance=request.user)
-        p_form = ProfileUpdateForm(instance=profile)
-
-    context = {
-        'u_form': u_form,
-        'p_form': p_form,
-        'user': request.user
-    }
-    return render(request, 'settings.html', context)
-
 @login_required
 def start_telegram_auth(request):
     token = request.user.profile.generate_token()
@@ -369,96 +78,67 @@ def finish_telegram_auth(request, token, chat_id):
 
     return redirect('settings')
 
-def user_wrapped_view(request):
-    return render(request, 'wrapped.html')
-
 # 2. API (Считает тяжелую статистику)
-@login_required
+@api_view(['GET'])
+@permission_classes([IsAuthenticated])
 def wrapped_data_api(request):
+    """
+    GET /api/v1/wrapped/
+    Считает и кэширует статистику просмотров пользователя.
+    """
     user = request.user
     cache_key = f'wrapped_stats_{user.id}'
 
-    user_logs = WatchLog.objects.filter(user=user)
+    if not WatchLog.objects.filter(user=user).exists():
+        return Response({'detail': 'No data found'}, status=status.HTTP_404_NOT_FOUND)
 
-    # ПРОВЕРКА В КОНСОЛИ
-    print(f"--- DEBUG FOR {user.username} ---")
-    print(f"Количество записей в логе: {user_logs.count()}")
-
-    if user_logs.count() == 0:
-        return JsonResponse({'error': 'No data found'}, status=404)
-
-    # Пытаемся достать готовый JSON из кэша
     data = cache.get(cache_key)
+    if data:
+        return Response(data)
 
-    if not data:
-        print(f"⚡ Пересчет статистики для {user.username}...")
+    total_seconds = WatchLog.objects.filter(user=user) \
+                        .aggregate(Sum('seconds_watched'))['seconds_watched__sum'] or 0
+    total_hours = round(total_seconds / 3600, 1)
+    total_days = round(total_hours / 24, 1)
 
-        # --- А. Общее время ---
-        total_seconds = WatchLog.objects.filter(user=user)\
-            .aggregate(Sum('seconds_watched'))['seconds_watched__sum'] or 0
-        total_hours = round(total_seconds / 3600, 1)
-        total_days = round(total_hours / 24, 1)
+    hours_qs = WatchLog.objects.filter(user=user) \
+        .annotate(hour=ExtractHour('timestamp')) \
+        .values('hour') \
+        .annotate(count=Count('id')) \
+        .order_by('hour')
 
-        # --- Б. Активность по часам (Заполняем все 24 часа) ---
-        # Получаем данные из БД (только те часы, где есть просмотры)
-        hours_qs = WatchLog.objects.filter(user=user)\
-            .annotate(hour=ExtractHour('timestamp'))\
-            .values('hour')\
-            .annotate(count=Count('id'))\
-            .order_by('hour')
+    hours_dict = {h: 0 for h in range(24)}
+    for entry in hours_qs:
+        hours_dict[entry['hour']] = entry['count']
 
-        # Превращаем в словарь {0: 0, 1: 5, ... 23: 0}
-        hours_dict = {h: 0 for h in range(24)}
-        for entry in hours_qs:
-            hours_dict[entry['hour']] = entry['count']
+    night_activity = sum(hours_dict[h] for h in [23, 0, 1, 2, 3, 4])
+    day_activity = sum(hours_dict.values()) - night_activity
+    is_owl = night_activity > (day_activity * 0.3)
 
-        chart_hours_labels = [f"{h:02d}:00" for h in range(24)]
-        chart_hours_data = list(hours_dict.values())
+    genres_qs = WatchLog.objects.filter(user=user) \
+        .values('anime__genres__name') \
+        .annotate(total=Count('id')) \
+        .order_by('-total')[:5]
 
-        # Определяем "Сову" (если активность с 23 до 04 больше, чем днем)
-        night_activity = sum([hours_dict[h] for h in [23, 0, 1, 2, 3, 4]])
-        day_activity = sum(chart_hours_data) - night_activity
-        is_owl = night_activity > (day_activity * 0.3) # Если ночью > 30% активности
+    top_anime_qs = WatchLog.objects.filter(user=user) \
+        .values('anime__name_ru', 'anime__poster_path') \
+        .annotate(total=Count('id')) \
+        .order_by('-total').first()
 
-        # --- В. Топ Жанров ---
-        genres_qs = WatchLog.objects.filter(user=user)\
-            .values('anime__genres__name')\
-            .annotate(total=Count('id'))\
-            .order_by('-total')[:5]
+    data = {
+        'total_hours': total_hours,
+        'total_days': total_days,
+        'is_owl': is_owl,
+        'top_anime_title': top_anime_qs['anime__name_ru'] if top_anime_qs else None,
+        'top_anime_poster': top_anime_qs['anime__poster_path'] if top_anime_qs else None,
+        'chart_hours_labels': [f"{h:02d}:00" for h in range(24)],
+        'chart_hours_data': list(hours_dict.values()),
+        'chart_genres_labels': [item['anime__genres__name'] for item in genres_qs],
+        'chart_genres_data': [item['total'] for item in genres_qs],
+    }
 
-        chart_genres_labels = [item['anime__genres__name'] for item in genres_qs]
-        chart_genres_data = [item['total'] for item in genres_qs]
-
-        # --- Г. Любимое аниме (по количеству записей) ---
-        top_anime_qs = WatchLog.objects.filter(user=user)\
-            .values('anime__name_ru', 'anime__poster_path')\
-            .annotate(total=Count('id'))\
-            .order_by('-total').first()
-
-        top_anime_title = top_anime_qs['anime__name_ru'] if top_anime_qs else "Пока пусто"
-        top_anime_poster = top_anime_qs['anime__poster_path'] if top_anime_qs else ""
-
-        # Формируем итоговый словарь
-        data = {
-            'total_hours': total_hours,
-            'total_days': total_days,
-            'is_owl': is_owl,
-            'top_anime_title': top_anime_title,
-            'top_anime_poster': top_anime_poster,
-
-            # Данные для графиков
-            'chart_hours_labels': chart_hours_labels,
-            'chart_hours_data': chart_hours_data,
-            'chart_genres_labels': chart_genres_labels,
-            'chart_genres_data': chart_genres_data,
-        }
-
-        # Сохраняем в кэш на 24 часа
-        cache.set(cache_key, data, 86400)
-    else:
-        print("🚀 Отдал данные из кэша (API)")
-
-    return JsonResponse(data)
+    cache.set(cache_key, data, 86400)
+    return Response(data)
 
 
 # kodik_parser = KodikParser(validate_token=False)
@@ -475,68 +155,250 @@ def get_kodik_parser():
     return _kodik_parser_instance
 
 
-@require_GET
+@api_view(['GET'])
+@permission_classes([AllowAny])
 def kodik_link(request, slug):
+    anime = get_object_or_404(AnimeTitle, code=slug)
+    if not anime.shikimori_id:
+        return Response({'detail': 'No Shikimori ID linked'}, status=status.HTTP_404_NOT_FOUND)
+
+    episode_num = request.query_params.get('episode', 1)
+    translation_id = request.query_params.get('translation', '0')
+    requested_quality = int(request.query_params.get('quality', 720))
+    cache_key = f"kodik_stream_{anime.shikimori_id}_ep_{episode_num}_q_{requested_quality}_tr_{translation_id}"
+    cached_url = cache.get(cache_key)
+    if cached_url:
+        return Response({'url': cached_url, 'source': 'cache'})
     try:
-        anime = get_object_or_404(AnimeTitle, code=slug)
-        episode_num = request.GET.get('episode', 1)
-        translation_id = request.GET.get('translation', '0')
-        # Получаем качество из запроса, по умолчанию 720
-        requested_quality = int(request.GET.get('quality', 720))
-
-        if not anime.shikimori_id:
-            return JsonResponse({'error': 'No Shikimori ID linked'}, status=404)
-
-        # Добавляем качество в ключ кэша
-        cache_key = f"kodik_stream_{anime.shikimori_id}_ep_{episode_num}_q_{requested_quality}_tr_{translation_id}"
-        cached_url = cache.get(cache_key)
-
-        if cached_url:
-            return JsonResponse({'url': cached_url, 'source': 'cache'})
-
-        # Запрашиваем конкретное качество у Кодика
         link = get_kodik_parser().get_m3u8_playlist_link(
             id=str(anime.shikimori_id),
             id_type="shikimori",
             seria_num=int(episode_num),
             translation_id=translation_id,
-            quality=requested_quality  # Передаем нужное качество сюда
+            quality=requested_quality,
         )
-
         if link:
             if link.startswith('//'):
                 link = 'https:' + link
             cache.set(cache_key, link, timeout=7200)
-            return JsonResponse({'url': link, 'source': 'api', 'quality': requested_quality})
+            return Response({'url': link, 'source': 'api', 'quality': requested_quality})
 
-        return JsonResponse({'error': 'Video not found'}, status=404)
+        return Response({'detail': 'Video not found'}, status=status.HTTP_404_NOT_FOUND)
     except Exception as e:
-        return JsonResponse({'error': str(e)}, status=500)
+        print(f"Kodik error: {e}")
+        return Response({'detail': 'Kodik недоступен'}, status=status.HTTP_503_SERVICE_UNAVAILABLE)
 
-@require_GET
+
+@api_view(['GET'])
+@permission_classes([AllowAny])
 def kodik_translations(request, slug):
+    anime = get_object_or_404(AnimeTitle, code=slug)
+    if not anime.shikimori_id:
+        return Response({'translations': [], 'series_count': 0})
+
+    cache_key = f"kodik_trans_{anime.shikimori_id}"
+    cached = cache.get(cache_key)
+    if cached:
+        return Response(cached)
     try:
-        anime = get_object_or_404(AnimeTitle, code=slug)
-        if not anime.shikimori_id:
-            return JsonResponse({'error': 'No ID'}, status=404)
-
-        cache_key = f"kodik_trans_{anime.shikimori_id}"
-        cached_data = cache.get(cache_key)
-        if cached_data:
-            return JsonResponse({'translations': cached_data})
-
         info = get_kodik_parser().get_info(id=str(anime.shikimori_id), id_type="shikimori")
-
         if info:
             data = {
                 'translations': info.get('translations', []),
-                'series_count': info.get('series_count', 1), # <-- Добавили количество серий
+                'series_count': info.get('series_count', 1),
             }
-            # translations — это список словарей: [{'id': '609', 'name': 'AniDUB', 'type': 'voice'}, ...]
-
             cache.set(cache_key, data, timeout=43200)
-            return JsonResponse(data)
-
-        return JsonResponse({'translations': [], 'series_count': 0})
+            return Response(data)
+        return Response({'translations': [], 'series_count': 0})
     except Exception as e:
-        return JsonResponse({'error': str(e)}, status=500)
+        return Response({'translations': [], 'series_count': 0})
+
+
+#               ---------API`s DRF-------
+class AnimeStandardPagination(PageNumberPagination):
+    page_size = 20
+    page_size_query_param = 'page_size'
+
+
+class AnimeTitleViewSet(viewsets.ReadOnlyModelViewSet):
+    pagination_class = AnimeStandardPagination
+    lookup_field = 'code'
+    permission_classes = [AllowAny]
+
+    def get_queryset(self):
+        queryset = AnimeTitle.objects.prefetch_related('genres', 'episodes').order_by('-updated_at')
+        query = self.request.query_params.get('q')
+        if query:
+            queryset = queryset.filter(
+                Q(name_ru__icontains=query) | Q(name_en__icontains=query)
+            )
+        return queryset
+
+    def get_serializer_class(self):
+        if self.action == 'retrieve':
+            return AnimeTitleDetailSerializer
+        return AnimeTitleListSerializer
+
+
+class UserLibraryViewSet(viewsets.ModelViewSet):
+    permission_classes = [IsAuthenticated]
+    serializer_class = UserAnimeListSerializer
+    http_method_names = ['get', 'post', 'patch', 'delete', 'head', 'options']
+
+    def get_queryset(self):
+        return UserAnimeList.objects.filter(user=self.request.user).select_related('anime')
+
+    def perform_create(self, serializer):
+        serializer.save(user=self.request.user)
+
+
+@api_view(['GET', 'PATCH'])
+@permission_classes([IsAuthenticated])
+def profile_view(request):
+    profile, _ = Profile.objects.get_or_create(user=request.user)
+
+    if request.method == 'PATCH':
+        serializer = ProfileSerializer(profile, data=request.data, partial=True)
+        if serializer.is_valid():
+            serializer.save()
+            return Response(serializer.data)
+        return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
+
+    return Response(ProfileSerializer(profile).data)
+
+
+@api_view(['GET'])
+@permission_classes([IsAuthenticated])
+def history_view(request):
+    raw = EpisodeHistory.objects.filter(user=request.user) \
+        .select_related('episode__anime') \
+        .order_by('-updated_at')[:100]
+
+    unique, seen = [], set()
+    for item in raw:
+        anime_id = item.episode.anime_id
+        if anime_id not in seen:
+            unique.append(item)
+            seen.add(anime_id)
+        if len(unique) == 20:
+            break
+
+    return Response(EpisodeHistorySerializer(unique, many=True).data)
+
+
+@api_view(['POST'])
+@permission_classes([IsAuthenticated])
+def save_progress(request):
+    """
+    POST /api/v1/save-progress/
+    Body: { "episode_id": 1, "time": 123 }
+    """
+    episode_id = request.data.get('episode_id')
+    current_time = request.data.get('time')
+
+    if not episode_id or current_time is None:
+        return Response({'detail': 'Missing data'}, status=status.HTTP_400_BAD_REQUEST)
+
+    try:
+        episode = Episode.objects.select_related('anime').get(id=episode_id)
+    except Episode.DoesNotExist:
+        return Response({'detail': 'Episode not found'}, status=status.HTTP_404_NOT_FOUND)
+
+    try:
+        history, created = EpisodeHistory.objects.get_or_create(
+            user=request.user,
+            episode=episode,
+            defaults={'timestamp': current_time}
+        )
+        if not created:
+            diff = current_time - history.timestamp
+            if 0 < diff < 300:
+                WatchLog.objects.create(
+                    user=request.user,
+                    anime=episode.anime,
+                    episode_number=episode.ordinal,
+                    seconds_watched=diff
+                )
+            history.timestamp = current_time
+            history.save()
+
+        return Response({'status': 'ok'})
+    except Exception as e:
+        return Response({'detail': str(e)}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
+
+
+@api_view(['POST'])
+@permission_classes([IsAuthenticated])
+def toggle_subscription(request):
+    anime_code = request.data.get('anime_slug')
+    profile = getattr(request.user, 'profile', None)
+
+    if not profile or not profile.telegram_id:
+        return Response(
+            {'detail': 'Сначала привяжите Telegram в настройках!'},
+            status=status.HTTP_400_BAD_REQUEST
+        )
+
+    try:
+        anime = AnimeTitle.objects.get(code=anime_code)
+    except AnimeTitle.DoesNotExist:
+        return Response({'detail': 'Аниме не найдено'}, status=status.HTTP_404_NOT_FOUND)
+
+    sub, created = Subscription.objects.get_or_create(user=request.user, anime=anime)
+    if not created:
+        sub.delete()
+        return Response({'status': 'unsubscribed'})
+
+    send_subscription_confirmation(profile.telegram_id, anime)
+    return Response({'status': 'subscribed'}, status=status.HTTP_201_CREATED)
+
+
+@api_view(['GET'])
+@permission_classes([IsAuthenticated])
+def my_subscriptions(request):
+    subs = Subscription.objects.filter(user=request.user).select_related('anime')
+    anime_list = [s.anime for s in subs]
+    return Response(AnimeTitleListSerializer(anime_list, many=True).data)
+
+
+@api_view(['POST'])
+@permission_classes([AllowAny])
+def register_view(request):
+    serializer = RegisterSerializer(data=request.data)
+    if serializer.is_valid():
+        user = serializer.save()
+        # Сразу возвращаем токены, чтобы React не делал лишний запрос на логин
+        from rest_framework_simplejwt.tokens import RefreshToken
+        refresh = RefreshToken.for_user(user)
+        return Response({
+            'refresh': str(refresh),
+            'access': str(refresh.access_token),
+        }, status=status.HTTP_201_CREATED)
+    return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
+
+@api_view(['GET'])
+@permission_classes([IsAuthenticated])
+def anime_user_data(request, slug):
+    anime = get_object_or_404(AnimeTitle, code=slug)
+    user_status = None
+    try:
+        entry = UserAnimeList.objects.get(user=request.user, anime=anime)
+        user_status = entry.status
+    except UserAnimeList.DoesNotExist:
+        pass
+
+    is_subscribed = Subscription.objects.filter(
+        user=request.user, anime=anime
+    ).exists()
+
+    last_history = EpisodeHistory.objects.filter(
+        user=request.user, episode__anime=anime
+    ).select_related('episode').order_by('-updated_at').first()
+
+    return Response({
+        'user_status': user_status,
+        'is_subscribed': is_subscribed,
+        'last_episode_id': last_history.episode.id if last_history else None,
+        'last_episode_ordinal': last_history.episode.ordinal if last_history else None,
+        'last_timestamp': last_history.timestamp if last_history else 0,
+    })

@@ -5,6 +5,8 @@ services:
         POSTGRES_DB: ${DB_NAME}
         POSTGRES_USER: ${DB_USER}
         POSTGRES_PASSWORD: ${DB_PASSWORD}
+    ports:
+      - "5432:5432"
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -d ${DB_NAME} -U ${DB_USER}"]
       interval: 10s
@@ -15,6 +17,9 @@ services:
     volumes:
       - db-data:/var/lib/postgresql
   backend:
+    dns:
+      - 8.8.8.8
+      - 1.1.1.1
     build: .
     command: >
       sh -c "python manage.py collectstatic --noinput &&
@@ -33,21 +38,25 @@ services:
     command: python bot.py
     env_file:
       - .env
+    environment:
+      - DB_HOST=db
     depends_on:
       db:
         condition: service_healthy
-      backend:
-        condition: service_started
+#      backend:
+#        condition: service_started
   scheduler:
     build: .
     restart: always
     command: python manage.py run_scheduler
     env_file:
       - .env
+    environment:
+      - DB_HOST=db
     depends_on:
       db:
         condition: service_healthy
-      backend:
-        condition: service_started
+#      backend:
+#        condition: service_started
 volumes:
   db-data:
