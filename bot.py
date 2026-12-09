@@ -1,46 +1,56 @@
-import telebot
-from decouple import config
-import django
 import logging
 import os
+import django
+import telebot
+from decouple import config
+
+os.environ.setdefault('DJANGO_SETTINGS_MODULE', 'core.settings')
+django.setup()
+
+from django.db import close_old_connections
+from myanime.models import Profile
 
 BOT_TOKEN = config('TG_BOT_TOKEN')
 bot = telebot.TeleBot(BOT_TOKEN)
 
-SITE_URL = config('SITE_URL')
-os.environ.setdefault('DJANGO_SETTINGS_MODULE', 'core.settings') # Проверь имя папки core
-django.setup()
-
+os.makedirs('logs', exist_ok=True)
 bot_logger = logging.getLogger('tg_bot')
 bot_logger.setLevel(logging.INFO)
 
-# Файл логов бота
 bot_handler = logging.FileHandler(os.path.join('logs', 'bot.log'), encoding='utf-8')
 bot_handler.setFormatter(logging.Formatter('%(asctime)s [%(levelname)s] %(name)s: %(message)s'))
 bot_logger.addHandler(bot_handler)
 bot_logger.addHandler(logging.StreamHandler())
 
+
 @bot.message_handler(commands=['start'])
 def send_welcome(message):
-    args = message.text.split()
+    close_old_connections()
+    args = message.text.split(maxsplit=1)
 
-    if len(args) > 1:
-        token = args[1]
-        chat_id = message.chat.id
-        back_link = f"{SITE_URL}/connect-telegram/done/{token}/{chat_id}/"
-
-        text = (
-            f"👋 Привет, {message.from_user.first_name}!\n\n"
-            f"Для завершения привязки нажмите на кнопку ниже:"
-        )
-
-        markup = telebot.types.InlineKeyboardMarkup()
-        btn = telebot.types.InlineKeyboardButton(text="✅ Подтвердить привязку", url=back_link)
-        markup.add(btn)
-
-        bot.send_message(chat_id, text, reply_markup=markup)
-    else:
+    if len(args) < 2 or not args[1].strip():
         bot.send_message(message.chat.id, "Просто так меня запускать не надо. Зайди в настройки на сайте!")
+        return
+
+    token = args[1].strip()
+    chat_id = message.chat.id
+
+    profile = Profile.objects.select_related('user').filter(tg_auth_token=token).first()
+    if not profile:
+        bot.send_message(chat_id, "❌ Ссылка недействительна или устарела. Запроси новую в настройках на сайте.")
+        return
+
+    if Profile.objects.filter(telegram_id=chat_id).exclude(pk=profile.pk).exists():
+        bot.send_message(chat_id, "⚠️ Этот Telegram уже привязан к другому аккаунту. Сначала отвяжи его в настройках.")
+        return
+
+    profile.telegram_id = chat_id
+    profile.tg_auth_token = None
+    profile.save(update_fields=['telegram_id', 'tg_auth_token'])
+
+    bot_logger.info("Telegram %s привязан к пользователю %s", chat_id, profile.user.username)
+    bot.send_message(chat_id, f"✅ Telegram привязан к аккаунту <b>{profile.user.username}</b>!", parse_mode='HTML')
+
 
 bot_logger.info("Бот запущен...")
 bot.polling(non_stop=True, timeout=90, long_polling_timeout=90)
