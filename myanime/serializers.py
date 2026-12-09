@@ -1,8 +1,13 @@
 from rest_framework import serializers
+from django.contrib.auth import get_user_model
+from django.contrib.auth.password_validation import validate_password as django_validate_password
 from .models import AnimeTitle, Genre, Episode, Franchise, UserAnimeList, EpisodeHistory, Profile
-from django.contrib.auth.models import User
+from django.core.exceptions import ValidationError as DjangoValidationError
+
+User = get_user_model()
 
 class RegisterSerializer(serializers.ModelSerializer):
+    email = serializers.EmailField(required=False, allow_blank=True, allow_null=True)
     password = serializers.CharField(write_only=True, min_length=8)
     password2 = serializers.CharField(write_only=True)
 
@@ -10,15 +15,32 @@ class RegisterSerializer(serializers.ModelSerializer):
         model = User
         fields = ['username', 'email', 'password', 'password2']
 
+    def validate_email(self, value):
+        if not value:
+            return ""
+        email = value.strip().lower()
+        if User.objects.filter(email__iexact=email).exists():
+            raise serializers.ValidationError("Пользователь с таким email уже зарегистрирован.")
+        return email
+
     def validate(self, data):
         if data['password'] != data['password2']:
             raise serializers.ValidationError({"password2": "Пароли не совпадают."})
+
+        user = User(
+            username=data.get('username', ''),
+            email=data.get('email', ''),
+        )
+        try:
+            django_validate_password(data['password'], user=user)
+        except DjangoValidationError as e:
+            raise serializers.ValidationError({"password": list(e.messages)})
+
         return data
 
     def create(self, validated_data):
         validated_data.pop('password2')
-        user = User.objects.create_user(**validated_data)
-        return user
+        return User.objects.create_user(**validated_data)
 
 class GenreSerializer(serializers.ModelSerializer):
     class Meta:
@@ -48,27 +70,26 @@ class AnimeTitleDetailSerializer(serializers.ModelSerializer):
     episodes = EpisodeSerializer(many=True, read_only=True) # Джанго сам достанет серии по related_name='episodes'
     franchise_releases = serializers.SerializerMethodField()
     franchise_name = serializers.CharField(source='franchise.name', read_only=True, allow_null=True)
-    similar_anime = serializers.SerializerMethodField()
 
     class Meta:
         model = AnimeTitle
-        fields = '__all__'
+        fields = [
+            'id', 'code', 'name_ru', 'name_en', 'description',
+            'poster_path', 'year', 'kind', 'kind_ru', 'updated_at',
+            'shikimori_id', 'genres', 'episodes', 'franchise_name',
+            'franchise_releases'
+        ]
 
     def get_franchise_releases(self, obj):
         if obj.franchise:
-            releases = obj.franchise.releases.exclude(id=obj.id).order_by('franchise_order', 'updated_at')
+            releases = (
+                obj.franchise.releases
+                .exclude(id=obj.id)
+                .prefetch_related('genres')
+                .order_by('franchise_order', 'updated_at'))
             return AnimeTitleListSerializer(releases, many=True).data
         return []
 
-    def get_similar_anime(self, obj):
-        from django.db.models import Count
-        anime_genres = obj.genres.all()
-        similar = AnimeTitle.objects.filter(genres__in=anime_genres) \
-            .exclude(id=obj.id) \
-            .annotate(same_genres=Count('genres')) \
-            .order_by('-same_genres', '-updated_at') \
-            .distinct()[:6]
-        return AnimeTitleListSerializer(similar, many=True).data
 
 
 class UserAnimeListSerializer(serializers.ModelSerializer):

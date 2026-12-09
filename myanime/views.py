@@ -15,7 +15,7 @@ from rest_framework import viewsets
 from rest_framework.pagination import PageNumberPagination
 from rest_framework.permissions import IsAuthenticated, AllowAny
 from rest_framework_simplejwt.tokens import RefreshToken
-from rest_framework.decorators import api_view, permission_classes
+from rest_framework.decorators import api_view, permission_classes, action
 from rest_framework.response import Response
 from rest_framework import status
 from .serializers import AnimeTitleListSerializer, AnimeTitleDetailSerializer, UserAnimeListSerializer, \
@@ -243,6 +243,7 @@ def kodik_translations(request, slug):
 class AnimeStandardPagination(PageNumberPagination):
     page_size = 20
     page_size_query_param = 'page_size'
+    max_page_size = 100
 
 
 class AnimeTitleViewSet(viewsets.ReadOnlyModelViewSet):
@@ -253,7 +254,7 @@ class AnimeTitleViewSet(viewsets.ReadOnlyModelViewSet):
     def get_queryset(self):
         queryset = AnimeTitle.objects.prefetch_related('genres').order_by('-updated_at')
         if self.action == 'retrieve':
-            queryset = queryset.prefetch_related('episodes')
+            queryset = queryset.select_related('franchise').prefetch_related('episodes')
         query = self.request.query_params.get('q')
         if query:
             queryset = queryset.filter(
@@ -265,6 +266,34 @@ class AnimeTitleViewSet(viewsets.ReadOnlyModelViewSet):
         if self.action == 'retrieve':
             return AnimeTitleDetailSerializer
         return AnimeTitleListSerializer
+
+    @action(detail=True, methods=['get'])
+    def similar(self, request, *args, **kwargs):
+        code = kwargs[self.lookup_field]
+        cache_key = f'anime_similar:{code}'
+
+        cached_data = cache.get(cache_key)
+        if cached_data is not None:
+            return Response(cached_data)
+        obj = self.get_object()
+        genre_ids = [g.id for g in obj.genres.all()]
+        if not genre_ids:
+            cache.set(cache_key, [], timeout=60 * 60)
+            return Response([])
+
+        similar_qs = (AnimeTitle.objects.filter(genres__in=genre_ids)
+            .exclude(id=obj.id)
+            .annotate(same_genres=Count('genres'))
+            .prefetch_related('genres')
+            .order_by('-same_genres', '-updated_at')[:6]
+        )
+        data = AnimeTitleListSerializer(
+            similar_qs,
+            many=True,
+            context=self.get_serializer_context()
+        ).data
+        cache.set(cache_key, data, timeout=60 * 60)
+        return Response(data)
 
 
 class UserLibraryViewSet(viewsets.ModelViewSet):
