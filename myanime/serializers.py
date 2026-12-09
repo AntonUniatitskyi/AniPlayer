@@ -81,7 +81,7 @@ class UserAnimeListSerializer(serializers.ModelSerializer):
         read_only_fields = ['id', 'updated_at']
 
     def create(self, validated_data):
-        user = self.context['request'].user
+        user = validated_data.pop('user')
         anime_code = validated_data.pop('anime_code')
         status_value = validated_data.get('status')
 
@@ -90,9 +90,6 @@ class UserAnimeListSerializer(serializers.ModelSerializer):
         except AnimeTitle.DoesNotExist:
             raise serializers.ValidationError({"anime_code": "Аниме с таким кодом не найдено."})
 
-        if not status_value or status_value == 'none':
-            UserAnimeList.objects.filter(user=user, anime=anime).delete()
-            return UserAnimeList(user=user, anime=anime, status='none')
 
         user_anime, created = UserAnimeList.objects.update_or_create(
             user=user,
