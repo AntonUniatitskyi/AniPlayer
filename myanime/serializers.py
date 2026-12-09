@@ -3,7 +3,9 @@ from django.contrib.auth.tokens import default_token_generator
 from django.db import transaction
 from django.db.models import Q
 from django.utils.encoding import force_bytes, force_str
+from django.utils.html import strip_tags
 from django.utils.http import urlsafe_base64_encode, urlsafe_base64_decode
+from django.utils.text import Truncator
 from rest_framework import serializers
 from django.contrib.auth import get_user_model
 from django.contrib.auth.password_validation import validate_password as django_validate_password
@@ -301,3 +303,22 @@ class EpisodeHistorySerializer(serializers.ModelSerializer):
     class Meta:
         model = EpisodeHistory
         fields = ['episode_id', 'episode_ordinal', 'anime', 'timestamp', 'updated_at']
+
+
+class AnimeTitleSliderSerializer(serializers.ModelSerializer):
+    genres = GenreSerializer(many=True, read_only=True)
+    description = serializers.SerializerMethodField()
+
+    class Meta:
+        model = AnimeTitle
+        fields = [
+            'id', 'code', 'name_ru', 'name_en',
+            'poster_path', 'year', 'kind_ru',
+            'description', 'genres',
+        ]
+
+    def get_description(self, obj):
+        if not obj.description:
+            return ""
+        clean_text = strip_tags(obj.description).strip()
+        return Truncator(clean_text).chars(300)

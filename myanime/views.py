@@ -24,7 +24,7 @@ from rest_framework import status
 
 from .serializers import AnimeTitleListSerializer, AnimeTitleDetailSerializer, UserAnimeListSerializer, \
     ProfileSerializer, EpisodeHistorySerializer, RegisterSerializer, PasswordChangeSerializer, \
-    PasswordResetRequestSerializer, PasswordResetConfirmSerializer
+    PasswordResetRequestSerializer, PasswordResetConfirmSerializer, AnimeTitleSliderSerializer
 from myanime.telegram_client import send_message
 from django.conf import settings
 
@@ -323,6 +323,24 @@ class AnimeTitleViewSet(viewsets.ReadOnlyModelViewSet):
         cache.set(cache_key, data, timeout=60 * 60)
         return Response(data)
 
+    @action(detail=False, methods=['get'])
+    def slider(self, request, *args, **kwargs):
+        def fetch_slider_data():
+            qs = (
+                AnimeTitle.objects
+                .exclude(Q(poster_path='') | Q(poster_path__isnull=True))
+                .prefetch_related('genres')
+                .order_by('-updated_at')[:5]
+            )
+            return AnimeTitleSliderSerializer(
+                qs,
+                many=True,
+                context=self.get_serializer_context(),
+            ).data
+
+        data = cache.get_or_set('anime_slider', fetch_slider_data, timeout=60 * 3)
+        return Response(data)
+
 
 class UserLibraryViewSet(viewsets.ModelViewSet):
     permission_classes = [IsAuthenticated]
@@ -490,12 +508,7 @@ def register_view(request):
 @permission_classes([IsAuthenticated])
 def anime_user_data(request, slug):
     anime = get_object_or_404(AnimeTitle, code=slug)
-    user_status = None
-    try:
-        entry = UserAnimeList.objects.get(user=request.user, anime=anime)
-        user_status = entry.status
-    except UserAnimeList.DoesNotExist:
-        pass
+    entry = UserAnimeList.objects.filter(user=request.user, anime=anime).first()
 
     is_subscribed = Subscription.objects.filter(
         user=request.user, anime=anime
@@ -506,7 +519,8 @@ def anime_user_data(request, slug):
     ).select_related('episode').order_by('-updated_at').first()
 
     return Response({
-        'user_status': user_status,
+        'user_status': entry.status if entry else None,
+        'library_id': entry.id if entry else None,
         'is_subscribed': is_subscribed,
         'last_episode_id': last_history.episode.id if last_history else None,
         'last_episode_ordinal': last_history.episode.ordinal if last_history else None,
