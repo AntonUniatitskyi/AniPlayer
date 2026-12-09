@@ -1,4 +1,5 @@
 import json
+import logging
 
 from django.contrib.auth.decorators import login_required
 from django.db.models import Q, Count, Sum
@@ -7,18 +8,20 @@ from django.contrib import messages
 import requests
 from django.core.cache import cache
 from decouple import config
-from django.db.models import Count
 from django.db.models.functions import ExtractHour
 from anime_parsers_ru import KodikParser
 from .models import AnimeTitle, Episode, EpisodeHistory, UserAnimeList, Profile, Subscription, WatchLog
 from rest_framework import viewsets
 from rest_framework.pagination import PageNumberPagination
 from rest_framework.permissions import IsAuthenticated, AllowAny
+from rest_framework_simplejwt.tokens import RefreshToken
 from rest_framework.decorators import api_view, permission_classes
 from rest_framework.response import Response
 from rest_framework import status
 from .serializers import AnimeTitleListSerializer, AnimeTitleDetailSerializer, UserAnimeListSerializer, \
     ProfileSerializer, EpisodeHistorySerializer, RegisterSerializer
+
+logger = logging.getLogger(__name__)
 
 # Create your views here.
 def send_subscription_confirmation(chat_id, anime):
@@ -52,10 +55,10 @@ def send_subscription_confirmation(chat_id, anime):
             "chat_id": chat_id,
             "text": message,
             "parse_mode": "HTML",
-            "reply_markup": json.dumps(keyboard)  # <--- МАГИЯ ЗДЕСЬ
+            "reply_markup": json.dumps(keyboard)
         }, timeout=2)
     except Exception as e:
-        print(f"Ошибка отправки подтверждения: {e}")
+        logger.warning("Ошибка отправки подтверждения в Telegram: %s", type(e).__name__)
 
 @login_required
 def start_telegram_auth(request):
@@ -154,17 +157,38 @@ def get_kodik_parser():
         _kodik_parser_instance = KodikParser(validate_token=False)
     return _kodik_parser_instance
 
+ALLOWED_QUALITIES = {360, 480, 720, 1080}
+
 
 @api_view(['GET'])
 @permission_classes([AllowAny])
 def kodik_link(request, slug):
+    try:
+        episode_num = int(request.query_params.get('episode', 1))
+        requested_quality = int(request.query_params.get('quality', 720))
+    except (ValueError, TypeError):
+        return Response(
+            {'detail': 'Параметры episode и quality должны быть целыми числами.'},
+            status=status.HTTP_400_BAD_REQUEST
+        )
+
+    if episode_num < 1:
+        return Response(
+            {'detail': 'Номер серии должен быть не меньше 1.'},
+            status=status.HTTP_400_BAD_REQUEST
+        )
+
+    if requested_quality not in ALLOWED_QUALITIES:
+        return Response(
+            {'detail': f'Недопустимое качество. Допустимые значения: {sorted(ALLOWED_QUALITIES)}'},
+            status=status.HTTP_400_BAD_REQUEST
+        )
+    translation_id = request.query_params.get('translation', '0')
+
     anime = get_object_or_404(AnimeTitle, code=slug)
     if not anime.shikimori_id:
         return Response({'detail': 'No Shikimori ID linked'}, status=status.HTTP_404_NOT_FOUND)
 
-    episode_num = request.query_params.get('episode', 1)
-    translation_id = request.query_params.get('translation', '0')
-    requested_quality = int(request.query_params.get('quality', 720))
     cache_key = f"kodik_stream_{anime.shikimori_id}_ep_{episode_num}_q_{requested_quality}_tr_{translation_id}"
     cached_url = cache.get(cache_key)
     if cached_url:
@@ -173,7 +197,7 @@ def kodik_link(request, slug):
         link = get_kodik_parser().get_m3u8_playlist_link(
             id=str(anime.shikimori_id),
             id_type="shikimori",
-            seria_num=int(episode_num),
+            seria_num=episode_num,
             translation_id=translation_id,
             quality=requested_quality,
         )
@@ -185,7 +209,7 @@ def kodik_link(request, slug):
 
         return Response({'detail': 'Video not found'}, status=status.HTTP_404_NOT_FOUND)
     except Exception as e:
-        print(f"Kodik error: {e}")
+        logger.warning("Kodik link error: %s", type(e).__name__)
         return Response({'detail': 'Kodik недоступен'}, status=status.HTTP_503_SERVICE_UNAVAILABLE)
 
 
@@ -211,6 +235,7 @@ def kodik_translations(request, slug):
             return Response(data)
         return Response({'translations': [], 'series_count': 0})
     except Exception as e:
+        logger.warning("Kodik translations error: %s", type(e).__name__)
         return Response({'translations': [], 'series_count': 0})
 
 
@@ -226,7 +251,9 @@ class AnimeTitleViewSet(viewsets.ReadOnlyModelViewSet):
     permission_classes = [AllowAny]
 
     def get_queryset(self):
-        queryset = AnimeTitle.objects.prefetch_related('genres', 'episodes').order_by('-updated_at')
+        queryset = AnimeTitle.objects.prefetch_related('genres').order_by('-updated_at')
+        if self.action == 'retrieve':
+            queryset = queryset.prefetch_related('episodes')
         query = self.request.query_params.get('q')
         if query:
             queryset = queryset.filter(
@@ -293,11 +320,29 @@ def save_progress(request):
     POST /api/v1/save-progress/
     Body: { "episode_id": 1, "time": 123 }
     """
-    episode_id = request.data.get('episode_id')
-    current_time = request.data.get('time')
+    raw_episode_id = request.data.get('episode_id')
+    raw_time = request.data.get('time')
 
-    if not episode_id or current_time is None:
-        return Response({'detail': 'Missing data'}, status=status.HTTP_400_BAD_REQUEST)
+    if raw_episode_id is None or raw_time is None:
+        return Response(
+            {'detail': 'Отсутствуют обязательные поля episode_id или time'},
+            status=status.HTTP_400_BAD_REQUEST
+        )
+
+    try:
+        episode_id = int(raw_episode_id)
+        current_time = int(raw_time)
+    except (ValueError, TypeError):
+        return Response(
+            {'detail': 'Параметры episode_id и time должны быть целыми числами.'},
+            status=status.HTTP_400_BAD_REQUEST
+        )
+
+    if current_time < 0 or episode_id < 1:
+        return Response(
+            {'detail': 'Параметр time не может быть отрицательным, а episode_id должен быть больше 0.'},
+            status=status.HTTP_400_BAD_REQUEST
+        )
 
     try:
         episode = Episode.objects.select_related('anime').get(id=episode_id)
@@ -323,9 +368,12 @@ def save_progress(request):
             history.save()
 
         return Response({'status': 'ok'})
-    except Exception as e:
-        return Response({'detail': str(e)}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
-
+    except Exception:
+        logger.exception("Save progress failed")
+        return Response(
+            {'detail': 'Ошибка при сохранении прогресса'},
+            status=status.HTTP_500_INTERNAL_SERVER_ERROR
+        )
 
 @api_view(['POST'])
 @permission_classes([IsAuthenticated])
@@ -368,7 +416,6 @@ def register_view(request):
     if serializer.is_valid():
         user = serializer.save()
         # Сразу возвращаем токены, чтобы React не делал лишний запрос на логин
-        from rest_framework_simplejwt.tokens import RefreshToken
         refresh = RefreshToken.for_user(user)
         return Response({
             'refresh': str(refresh),
