@@ -1,3 +1,4 @@
+from django.db import transaction
 from rest_framework import serializers
 from django.contrib.auth import get_user_model
 from django.contrib.auth.password_validation import validate_password as django_validate_password
@@ -5,8 +6,13 @@ from .models import AnimeTitle, Genre, Episode, Franchise, UserAnimeList, Episod
 from django.core.exceptions import ValidationError as DjangoValidationError
 
 User = get_user_model()
+username_field = User._meta.get_field('username')
 
 class RegisterSerializer(serializers.ModelSerializer):
+    username = serializers.CharField(
+        max_length=username_field.max_length,
+        validators=username_field.validators,
+    )
     email = serializers.EmailField(required=False, allow_blank=True, allow_null=True)
     password = serializers.CharField(write_only=True, min_length=8)
     password2 = serializers.CharField(write_only=True)
@@ -14,6 +20,11 @@ class RegisterSerializer(serializers.ModelSerializer):
     class Meta:
         model = User
         fields = ['username', 'email', 'password', 'password2']
+
+    def validate_username(self, value):
+        if User.objects.filter(username__iexact=value).exists():
+            raise serializers.ValidationError("Это имя уже занято.")
+        return value
 
     def validate_email(self, value):
         if not value:
@@ -127,8 +138,17 @@ class UserAnimeListSerializer(serializers.ModelSerializer):
 
 
 class ProfileSerializer(serializers.ModelSerializer):
-    username = serializers.CharField(source='user.username', read_only=True)
-    email = serializers.CharField(source='user.email', read_only=True)
+    username = serializers.CharField(
+        source='user.username',
+        max_length=username_field.max_length,
+        validators=username_field.validators,
+    )
+    email = serializers.EmailField(
+        source='user.email',
+        required=False,
+        allow_blank=True,
+        allow_null=True,
+    )
     has_telegram = serializers.SerializerMethodField()
 
     class Meta:
@@ -142,6 +162,35 @@ class ProfileSerializer(serializers.ModelSerializer):
 
     def get_has_telegram(self, obj):
         return bool(obj.telegram_id)
+
+    def validate_username(self, value):
+        qs = User.objects.filter(username__iexact=value)
+        if self.instance:
+            qs = qs.exclude(pk=self.instance.user.pk)
+        if qs.exists():
+            raise serializers.ValidationError("Это имя уже занято")
+        return value
+
+    def validate_email(self, value):
+        if not value:
+            return ""
+        email = value.strip().lower()
+        qs = User.objects.filter(email__iexact=email)
+        if self.instance:
+            qs = qs.exclude(pk=self.instance.user.pk)
+        if qs.exists():
+            raise serializers.ValidationError("Этот email уже используется")
+        return email
+
+    def update(self, instance, validated_data):
+        user_data = validated_data.pop('user', {})
+        with transaction.atomic():
+            if user_data:
+                user = instance.user
+                for attr, value in user_data.items():
+                    setattr(user, attr, value)
+                user.save(update_fields=list(user_data.keys()))
+            return super().update(instance, validated_data)
 
 
 class EpisodeHistorySerializer(serializers.ModelSerializer):
