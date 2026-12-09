@@ -7,7 +7,7 @@ from difflib import SequenceMatcher
 
 import aiohttp
 from asgiref.sync import sync_to_async
-from django.db import transaction
+from django.db import transaction, IntegrityError
 from django.utils import timezone
 
 from .models import (AnimeTitle, Episode, Franchise, Genre, Subscription,
@@ -87,50 +87,55 @@ async def fetch_detail_data(sem, session, ani_id):
 
 # Load Anilibria
 def save_batch_to_db(batch_data, stats):
-    with transaction.atomic():
-        for rel_json in batch_data:
-            if not rel_json:
-                continue
+    for rel_json in batch_data:
+        if not rel_json:
+            continue
 
-            rel_data = rel_json.get('data') if 'data' in rel_json and isinstance(
-                rel_json['data'], dict) else rel_json
-            if not rel_data:
-                continue
+        rel_data = rel_json.get('data') if 'data' in rel_json and isinstance(
+            rel_json['data'], dict) else rel_json
+        if not rel_data:
+            continue
 
-            ani_id = rel_data.get('id')
-            if not ani_id:
-                continue
-            final_shiki_id = rel_data.get('shikimori_id')
+        ani_id = rel_data.get('id')
+        if not ani_id:
+            continue
+        alias = (rel_data.get('alias') or '').strip()
+        if not alias:
+            logger.warning("Пропуск тайтла anilibria_id=%s: пустой alias", ani_id)
+            continue
+        try:
+            with transaction.atomic():
+                final_shiki_id = rel_data.get('shikimori_id')
 
-            name_ru = rel_data.get('name', {}).get('main')
-            name_en = rel_data.get('name', {}).get('english')
-            year_val = rel_data.get('year')
-            if year_val:
-                try:
-                    year_val = int(year_val)
-                except (ValueError, TypeError):
-                    year_val = None
+                name_ru = rel_data.get('name', {}).get('main')
+                name_en = rel_data.get('name', {}).get('english')
+                year_val = rel_data.get('year')
+                if year_val:
+                    try:
+                        year_val = int(year_val)
+                    except (ValueError, TypeError):
+                        year_val = None
 
-            type_obj = rel_data.get('type')
-            kind_val = None
-            kind_desc = None
-            if isinstance(type_obj, dict):
-                kind_val = type_obj.get('value')       # "TV", "MOVIE", etc.
-                kind_desc = type_obj.get('description')
+                type_obj = rel_data.get('type')
+                kind_val = None
+                kind_desc = None
+                if isinstance(type_obj, dict):
+                    kind_val = type_obj.get('value')       # "TV", "MOVIE", etc.
+                    kind_desc = type_obj.get('description')
 
-            poster_obj = rel_data.get('poster', {})
-            poster_path = None
-            if final_shiki_id:
-                poster_path = f"https://shikimori.one/system/animes/original/{final_shiki_id}.jpg"
-            if not poster_path:
                 poster_obj = rel_data.get('poster', {})
-                if poster_obj.get('optimized'):
-                    poster_path = poster_obj['optimized'].get(
-                        'preview') or poster_obj['optimized'].get('thumbnail')
-
+                poster_path = None
+                if final_shiki_id:
+                    poster_path = f"https://shikimori.one/system/animes/original/{final_shiki_id}.jpg"
                 if not poster_path:
-                    poster_path = poster_obj.get(
-                        'preview') or poster_obj.get('thumbnail')
+                    poster_obj = rel_data.get('poster', {})
+                    if poster_obj.get('optimized'):
+                        poster_path = poster_obj['optimized'].get(
+                            'preview') or poster_obj['optimized'].get('thumbnail')
+
+                    if not poster_path:
+                        poster_path = poster_obj.get(
+                            'preview') or poster_obj.get('thumbnail')
                 if poster_path and poster_path.startswith('/'):
                     poster_path = BASE_SITE_URL + poster_path
                 api_updated = rel_data.get('updated_at')
@@ -243,6 +248,13 @@ def save_batch_to_db(batch_data, stats):
                             }
                         )
                         stats['episodes_saved'] += 1
+        except IntegrityError as e:
+            logger.error(
+                "IntegrityError при сохранении тайтла anilibria_id=%s (alias=%s): %s",
+                ani_id,
+                alias,
+                e,
+            )
 
 
 async def process_page(page, session, sem, catalog_url, stats):
@@ -480,9 +492,12 @@ async def link_anilibria_to_shikimori():
                 if original_path:
                     anime.poster_path = f"https://shikimori.one{original_path}"
 
-            await sync_to_async(anime.save)()
-            logger.info(
-                f"   [OK] {anime.name_ru} -> ID {shiki_id} (Score: {round(max_score, 2)})")
+            try:
+                await sync_to_async(anime.save)()
+                logger.info(
+                    f"   [OK] {anime.name_ru} -> ID {shiki_id} (Score: {round(max_score, 2)})")
+            except IntegrityError as e:
+                logger.error("IntegrityError при привязке shiki_id=%s к '%s': %s", shiki_id, anime.name_ru, e)
 
             await asyncio.sleep(0.6)
 
@@ -523,9 +538,12 @@ async def fetch_shikimori_catalog(limit_pages, stats=None):
 
                         if detail_data:
                             fr_name, fr_order = await get_shikimori_franchise(session, shiki_id)
-                            await sync_to_async(save_shikimori_detailed)(detail_data, stats, franchise_name=fr_name,
+                            try:
+                                await sync_to_async(save_shikimori_detailed)(detail_data, stats, franchise_name=fr_name,
                             franchise_order=fr_order)
-                            await asyncio.sleep(0.7)
+                                await asyncio.sleep(0.7)
+                            except IntegrityError as e:
+                                logger.error("IntegrityError при сохранении Shikimori ID=%s: %s", shiki_id, e)
 
                 logger.info(f"Страница {page} полностью обработана.")
 
