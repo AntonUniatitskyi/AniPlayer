@@ -81,6 +81,10 @@ MIDDLEWARE = [
     "django.middleware.clickjacking.XFrameOptionsMiddleware",
 ]
 
+AUTHENTICATION_BACKENDS = [
+    'myanime.auth_backends.CaseInsensitiveModelBackend',
+]
+
 CORS_ALLOWED_ORIGINS = [
     "http://localhost:5173",
 ]

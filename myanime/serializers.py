@@ -140,8 +140,8 @@ class UserAnimeListSerializer(serializers.ModelSerializer):
 class ProfileSerializer(serializers.ModelSerializer):
     username = serializers.CharField(
         source='user.username',
-        max_length=username_field.max_length,
-        validators=username_field.validators,
+        max_length=User._meta.get_field('username').max_length,
+        validators=User._meta.get_field('username').validators,
     )
     email = serializers.EmailField(
         source='user.email',
