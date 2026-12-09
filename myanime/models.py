@@ -42,7 +42,7 @@ class AnimeTitle(models.Model):
     )
     genres = models.ManyToManyField(Genre, related_name='animes', verbose_name="Жанры", blank=True)
 
-    code = models.CharField(max_length=255, verbose_name="Код (slug)")
+    code = models.CharField(max_length=255, verbose_name="Код (slug)", unique=True)
     name_ru = models.CharField(
         max_length=255, verbose_name="Название (русское)")
     name_en = models.CharField(
@@ -168,10 +168,6 @@ def create_user_profile(sender, instance, created, **kwargs):
     if created:
         Profile.objects.create(user=instance)
 
-@receiver(post_save, sender=User)
-def save_user_profile(sender, instance, **kwargs):
-    instance.profile.save()
-
 
 class Subscription(models.Model):
     user = models.ForeignKey(User, on_delete=models.CASCADE, related_name='subscriptions')
@@ -197,6 +193,7 @@ class WatchLog(models.Model):
         ordering = ['-timestamp']
         verbose_name = "Лог просмотра"
         verbose_name_plural = "Логи просмотров"
+        indexes = [models.Index(fields=['user', 'timestamp'])]
 
     def __str__(self):
         return f"{self.user} -> {self.anime.name_ru} (Эп. {self.episode_number})"
