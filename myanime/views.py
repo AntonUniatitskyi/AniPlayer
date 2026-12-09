@@ -1,15 +1,17 @@
-import json
+import html
 import logging
+import secrets
+from django.contrib.auth import update_session_auth_hash
 
 from django.contrib.auth.decorators import login_required
 from django.db.models import Q, Count, Sum
 from django.shortcuts import redirect, get_object_or_404
-from django.contrib import messages
-import requests
 from django.core.cache import cache
-from decouple import config
 from django.db.models.functions import ExtractHour
 from anime_parsers_ru import KodikParser
+from rest_framework.throttling import ScopedRateThrottle
+from rest_framework.views import APIView
+
 from .models import AnimeTitle, Episode, EpisodeHistory, UserAnimeList, Profile, Subscription, WatchLog
 from rest_framework import viewsets
 from rest_framework.pagination import PageNumberPagination
@@ -19,27 +21,25 @@ from rest_framework.decorators import api_view, permission_classes, action, pars
 from rest_framework.response import Response
 from rest_framework.parsers import FormParser, JSONParser, MultiPartParser
 from rest_framework import status
+
 from .serializers import AnimeTitleListSerializer, AnimeTitleDetailSerializer, UserAnimeListSerializer, \
-    ProfileSerializer, EpisodeHistorySerializer, RegisterSerializer
+    ProfileSerializer, EpisodeHistorySerializer, RegisterSerializer, PasswordChangeSerializer, \
+    PasswordResetRequestSerializer, PasswordResetConfirmSerializer
+from myanime.telegram_client import send_message
+from django.conf import settings
 
 logger = logging.getLogger(__name__)
 
 # Create your views here.
 def send_subscription_confirmation(chat_id, anime):
-    token = config('TG_BOT_TOKEN')
-    url = f"https://api.telegram.org/bot{token}/sendMessage"
-
-    try:
-        site_url = config('SITE_URL', default='http://127.0.0.1:8000')
-    except:
-        site_url = "http://127.0.0.1:8000"
-
-    anime_link = f"{site_url}/anime/{anime.code}"
+    base_url = settings.FRONTEND_URL.rstrip('/')
+    anime_link = f"{base_url}/anime/{anime.code}"
+    safe_title = html.escape(anime.name_ru)
 
     message = (
         f"🔔 <b>Подписка оформлена!</b>\n\n"
         f"Вы успешно подписались на обновления:\n"
-        f"📺 <b>{anime.name_ru}</b>\n\n"
+        f"📺 <b>{safe_title}</b>\n\n"
         f"Бот пришлет уведомление, как только выйдет новая серия."
     )
 
@@ -51,36 +51,63 @@ def send_subscription_confirmation(chat_id, anime):
         ]
     }
 
-    try:
-        requests.post(url, data={
-            "chat_id": chat_id,
-            "text": message,
-            "parse_mode": "HTML",
-            "reply_markup": json.dumps(keyboard)
-        }, timeout=2)
-    except Exception as e:
-        logger.warning("Ошибка отправки подтверждения в Telegram: %s", type(e).__name__)
+    send_message(chat_id, message, reply_markup=keyboard)
 
-@login_required
-def start_telegram_auth(request):
-    token = request.user.profile.generate_token()
-    bot_name = "aniplayerbot"
-    link = f"https://t.me/{bot_name}?start={token}"
 
-    return redirect(link)
+class PasswordChangeView(APIView):
+    permission_classes = [IsAuthenticated]
 
-def finish_telegram_auth(request, token, chat_id):
-    try:
-        profile = Profile.objects.get(tg_auth_token=token)
-        profile.telegram_id = chat_id
-        profile.tg_auth_token = ""
-        profile.save()
+    def post(self, request):
+        serializer = PasswordChangeSerializer(data=request.data, context={'request': request})
+        serializer.is_valid(raise_exception=True)
+        serializer.save()
+        return Response({"detail": "Пароль успешно изменён."}, status=status.HTTP_200_OK)
 
-        messages.success(request, 'Telegram успешно привязан! ✈️')
-    except Profile.DoesNotExist:
-        messages.error(request, 'Ошибка привязки: неверный токен.')
 
-    return redirect('settings')
+class TelegramLinkView(APIView):
+    permission_classes = [IsAuthenticated]
+
+    def post(self, request):
+        profile, _ = Profile.objects.get_or_create(user=request.user)
+        token = secrets.token_urlsafe(24)
+        profile.tg_auth_token = token
+        profile.save(update_fields=['tg_auth_token'])
+
+        url = f"https://t.me/{settings.TG_BOT_USERNAME}?start={token}"
+        return Response({"url": url}, status=status.HTTP_200_OK)
+
+    def delete(self, request):
+        profile, _ = Profile.objects.get_or_create(user=request.user)
+        profile.telegram_id = None
+        profile.tg_auth_token = None
+        profile.save(update_fields=['telegram_id', 'tg_auth_token'])
+        return Response({"detail": "Telegram отвязан."}, status=status.HTTP_200_OK)
+
+
+class PasswordResetRequestView(APIView):
+    permission_classes = [AllowAny]
+    throttle_classes = [ScopedRateThrottle]
+    throttle_scope = 'password_reset'
+
+    def post(self, request):
+        serializer = PasswordResetRequestSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        serializer.save()
+        return Response(
+            {"detail": "Если аккаунт существует и к нему привязан Telegram, мы отправили ссылку для сброса пароля."},
+            status=status.HTTP_200_OK,
+        )
+
+
+class PasswordResetConfirmView(APIView):
+    permission_classes = [AllowAny]
+
+    def post(self, request):
+        serializer = PasswordResetConfirmSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        serializer.save()
+        return Response({"detail": "Пароль успешно обновлён."}, status=status.HTTP_200_OK)
+
 
 # 2. API (Считает тяжелую статистику)
 @api_view(['GET'])

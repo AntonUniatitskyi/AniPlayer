@@ -1,12 +1,112 @@
+from django.conf import settings
+from django.contrib.auth.tokens import default_token_generator
 from django.db import transaction
+from django.db.models import Q
+from django.utils.encoding import force_bytes, force_str
+from django.utils.http import urlsafe_base64_encode, urlsafe_base64_decode
 from rest_framework import serializers
 from django.contrib.auth import get_user_model
 from django.contrib.auth.password_validation import validate_password as django_validate_password
 from .models import AnimeTitle, Genre, Episode, Franchise, UserAnimeList, EpisodeHistory, Profile
 from django.core.exceptions import ValidationError as DjangoValidationError
 
+from .telegram_client import send_message
+
 User = get_user_model()
 username_field = User._meta.get_field('username')
+
+
+class PasswordChangeSerializer(serializers.Serializer):
+    old_password = serializers.CharField(write_only=True)
+    new_password = serializers.CharField(write_only=True, min_length=8)
+    new_password2 = serializers.CharField(write_only=True)
+
+    def validate_old_password(self, value):
+        user = self.context['request'].user
+        if not user.check_password(value):
+            raise serializers.ValidationError("Неверный текущий пароль.")
+        return value
+
+    def validate(self, data):
+        if data['new_password'] != data['new_password2']:
+            raise serializers.ValidationError({"new_password2": "Новые пароли не совпадают."})
+
+        user = self.context['request'].user
+        try:
+            django_validate_password(data['new_password'], user=user)
+        except DjangoValidationError as e:
+            raise serializers.ValidationError({"new_password": list(e.messages)})
+
+        return data
+
+    def save(self, **kwargs):
+        user = self.context['request'].user
+        user.set_password(self.validated_data['new_password'])
+        user.save(update_fields=['password'])
+        return user
+
+
+class PasswordResetRequestSerializer(serializers.Serializer):
+    login = serializers.CharField(trim_whitespace=True)
+
+    def save(self):
+        login = self.validated_data['login']
+        user = (
+            User.objects
+            .filter(Q(username__iexact=login) | Q(email__iexact=login), is_active=True)
+            .select_related('profile')
+            .first()
+        )
+        if not user or not hasattr(user, 'profile') or not user.profile.telegram_id:
+            return
+
+        uid = urlsafe_base64_encode(force_bytes(user.pk))
+        token = default_token_generator.make_token(user)
+        base_url = settings.FRONTEND_URL.rstrip('/')
+        link = f"{base_url}/reset-password?uid={uid}&token={token}"
+
+        message = (
+            f"🔐 <b>Запрос на сброс пароля</b>\n\n"
+            f"Для пользователя: <b>{user.username}</b>\n"
+            f"Перейдите по ссылке, чтобы задать новый пароль:\n\n"
+            f"{link}\n\n"
+            f"⚠️ Ссылка действительна 24 часа."
+        )
+        send_message(user.profile.telegram_id, message)
+
+
+class PasswordResetConfirmSerializer(serializers.Serializer):
+    uid = serializers.CharField()
+    token = serializers.CharField()
+    new_password = serializers.CharField(write_only=True, min_length=8)
+    new_password2 = serializers.CharField(write_only=True)
+
+    def validate(self, data):
+        if data['new_password'] != data['new_password2']:
+            raise serializers.ValidationError({"new_password2": "Пароли не совпадают."})
+
+        try:
+            user_id = force_str(urlsafe_base64_decode(data['uid']))
+            user = User.objects.get(pk=user_id, is_active=True)
+        except (TypeError, ValueError, OverflowError, User.DoesNotExist):
+            raise serializers.ValidationError({"token": "Недействительная или устаревшая ссылка для сброса пароля."})
+
+        if not default_token_generator.check_token(user, data['token']):
+            raise serializers.ValidationError({"token": "Недействительная или устаревшая ссылка для сброса пароля."})
+
+        try:
+            django_validate_password(data['new_password'], user=user)
+        except DjangoValidationError as e:
+            raise serializers.ValidationError({"new_password": list(e.messages)})
+
+        data['user'] = user
+        return data
+
+    def save(self, **kwargs):
+        user = self.validated_data['user']
+        user.set_password(self.validated_data['new_password'])
+        user.save(update_fields=['password'])
+        return user
 
 class RegisterSerializer(serializers.ModelSerializer):
     username = serializers.CharField(

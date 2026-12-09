@@ -25,4 +25,8 @@ urlpatterns = [
     path('translations/<slug:slug>/', views.kodik_translations, name='kodik_translations'),
     path('wrapped/', views.wrapped_data_api, name='wrapped'),
     path('anime/<slug:slug>/user-data/', views.anime_user_data, name='anime_user_data'),
+    path('auth/password/change/', views.PasswordChangeView.as_view(), name='api-password-change'),
+    path('auth/password/reset/', views.PasswordResetRequestView.as_view(), name='api-password-reset'),
+    path('auth/password/reset/confirm/', views.PasswordResetConfirmView.as_view(), name='api-password-reset-confirm'),
+    path('profile/telegram/', views.TelegramLinkView.as_view(), name='api-profile-telegram'),
 ]
