@@ -328,7 +328,13 @@ class AnimeTitleViewSet(viewsets.ReadOnlyModelViewSet):
         def fetch_slider_data():
             qs = (
                 AnimeTitle.objects
-                .exclude(Q(poster_path='') | Q(poster_path__isnull=True))
+                .exclude(
+                    Q(poster_path__isnull=True)
+                    | Q(poster_path='')
+                    | Q(poster_path__contains='missing_original')
+                    | Q(description__isnull=True)
+                    | Q(description__in=['', 'Нет описания'])
+                )
                 .prefetch_related('genres')
                 .order_by('-updated_at')[:5]
             )
