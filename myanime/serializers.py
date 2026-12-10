@@ -197,7 +197,6 @@ class AnimeTitleDetailSerializer(serializers.ModelSerializer):
         if obj.franchise:
             releases = (
                 obj.franchise.releases
-                .exclude(id=obj.id)
                 .prefetch_related('genres')
                 .order_by('franchise_order', 'updated_at'))
             return AnimeTitleListSerializer(releases, many=True).data

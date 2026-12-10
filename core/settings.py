@@ -67,7 +67,8 @@ INSTALLED_APPS = [
     "myanime.apps.MyanimeConfig",
     "core",
     'channels',
-    "django_apscheduler"
+    "django_apscheduler",
+    "drf_spectacular"
 ]
 
 MIDDLEWARE = [
@@ -88,6 +89,7 @@ AUTHENTICATION_BACKENDS = [
 
 CORS_ALLOWED_ORIGINS = [
     "http://localhost:5173",
+    "http://127.0.0.1:5173",
 ]
 
 ROOT_URLCONF = "core.urls"
@@ -189,6 +191,7 @@ REST_FRAMEWORK = {
     'DEFAULT_THROTTLE_RATES': {
         'password_reset': '5/hour',
     },
+    "DEFAULT_SCHEMA_CLASS": "drf_spectacular.openapi.AutoSchema",
 }
 
 UNFOLD = {
