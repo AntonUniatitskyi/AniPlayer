@@ -5,13 +5,66 @@ import (
 	"log"
 	"net/http"
 	"os"
+	"strings"
+	"sync"
 
 	"github.com/coder/websocket"
-	"github.com/coder/websocket/wsjson"
 )
 
 type server struct {
 	jwtSecret []byte
+	mu        sync.Mutex // защищает rooms и Room.refs
+	rooms     map[string]*Room
+}
+
+const (
+	maxRooms          = 200
+	maxClientsPerRoom = 50
+	maxRoomIDLen      = 64
+)
+
+func (s *server) joinRoom(roomID string, c *Client) (*Room, string) {
+	s.mu.Lock()
+	r, ok := s.rooms[roomID]
+	if !ok {
+		if len(s.rooms) >= maxRooms {
+			s.mu.Unlock()
+			return nil, "server room limit reached"
+		}
+		r = newRoom(roomID)
+		s.rooms[roomID] = r
+		go r.run()
+	}
+
+	if r.refs >= maxClientsPerRoom {
+		s.mu.Unlock()
+		return nil, "room is full"
+	}
+
+	r.refs++
+	s.mu.Unlock()
+
+	// Мы держим ссылку (refs > 0), значит комната не может остановиться,
+	// и отправка в events безопасна.
+	r.events <- roomEvent{kind: eventJoin, client: c}
+	return r, ""
+}
+
+func (s *server) leaveRoom(r *Room, c *Client) {
+	if r == nil {
+		return
+	}
+
+	// Сначала сообщаем комнате (пока держим ссылку), потом отпускаем ссылку.
+	r.events <- roomEvent{kind: eventLeave, client: c}
+
+	s.mu.Lock()
+	r.refs--
+	if r.refs <= 0 {
+		delete(s.rooms, r.id)
+		close(r.stop)
+	}
+	s.mu.Unlock()
 }
 
 func (s *server) wsHandler(w http.ResponseWriter, r *http.Request) {
@@ -31,6 +84,15 @@ func (s *server) wsHandler(w http.ResponseWriter, r *http.Request) {
 	}
 	log.Printf("authenticated: %s (id=%s)", claims.Username, claims.UserID)
 
+	client := newClient(c, claims.UserID, claims.Username)
+	go client.writePump(r.Context())
+	defer client.close()
+
+	var currentRoom *Room
+	defer func() {
+		s.leaveRoom(currentRoom, client)
+	}()
+
 	for {
 		var msg Message
 
@@ -43,7 +105,7 @@ func (s *server) wsHandler(w http.ResponseWriter, r *http.Request) {
 		}
 
 		if err = json.Unmarshal(data, &msg); err != nil {
-			if writeErr := wsjson.Write(r.Context(), c, Message{Type: "error", Text: "invalid json"}); writeErr != nil {
+			if !client.trySend(Message{Type: "error", Text: "invalid json"}) {
 				return
 			}
 			continue
@@ -51,28 +113,53 @@ func (s *server) wsHandler(w http.ResponseWriter, r *http.Request) {
 
 		switch msg.Type {
 		case "ping":
-			err = wsjson.Write(r.Context(), c, Message{Type: "pong"})
-		case "echo":
-			err = wsjson.Write(r.Context(), c, Message{Type: "echo", Text: msg.Text})
-		default:
-			err = wsjson.Write(r.Context(), c, Message{Type: "error", Text: "unknown type"})
-		}
+			if !client.trySend(Message{Type: "pong"}) {
+				return
+			}
 
-		if err != nil {
-			return
+		case "join":
+			if msg.Room == "" || len(msg.Room) > maxRoomIDLen || strings.TrimSpace(msg.Room) == "" {
+				if !client.trySend(Message{Type: "error", Text: "invalid room"}) {
+					return
+				}
+				continue
+			}
+			if currentRoom != nil && currentRoom.id == msg.Room {
+				if !client.trySend(Message{Type: "error", Text: "already in this room"}) {
+					return
+				}
+				continue
+			}
+
+			s.leaveRoom(currentRoom, client)
+			currentRoom = nil
+
+			room, errText := s.joinRoom(msg.Room, client)
+			if errText != "" {
+				if !client.trySend(Message{Type: "error", Text: errText}) {
+					return
+				}
+				continue
+			}
+			currentRoom = room
+
+		default:
+			if !client.trySend(Message{Type: "error", Text: "unknown type"}) {
+				return
+			}
 		}
 	}
-
 }
 
 func main() {
-	secret := os.Getenv("JWT_SIGNING_KEY")
+	secret := strings.TrimSpace(os.Getenv("JWT_SIGNING_KEY"))
 	if secret == "" {
 		log.Fatal("JWT_SIGNING_KEY is required")
 	}
 
 	srv := &server{
 		jwtSecret: []byte(secret),
+		rooms:     make(map[string]*Room),
 	}
 
 	http.HandleFunc("/ws/", srv.wsHandler)
