@@ -14,7 +14,7 @@ router.register('library', views.UserLibraryViewSet, basename='user-library-api'
 urlpatterns = [
     path('', include(router.urls)),
     path('auth/register/', views.register_view, name='register'),
-    path('auth/login/', TokenObtainPairView.as_view(), name='token_obtain_pair'),
+    path('auth/login/', views.CustomTokenObtainPairView.as_view(), name='token_obtain_pair'),
     path('auth/refresh/', TokenRefreshView.as_view(), name='token_refresh'),
     path('profile/', views.profile_view, name='profile'),
     path('history/', views.history_view, name='history'),

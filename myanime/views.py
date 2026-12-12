@@ -16,19 +16,26 @@ from .models import AnimeTitle, Episode, EpisodeHistory, UserAnimeList, Profile,
 from rest_framework import viewsets
 from rest_framework.pagination import PageNumberPagination
 from rest_framework.permissions import IsAuthenticated, AllowAny
+from rest_framework_simplejwt.views import TokenObtainPairView
 from rest_framework_simplejwt.tokens import RefreshToken
 from rest_framework.decorators import api_view, permission_classes, action, parser_classes
 from rest_framework.response import Response
 from rest_framework.parsers import FormParser, JSONParser, MultiPartParser
 from rest_framework import status
 
-from .serializers import AnimeTitleListSerializer, AnimeTitleDetailSerializer, UserAnimeListSerializer, \
-    ProfileSerializer, EpisodeHistorySerializer, RegisterSerializer, PasswordChangeSerializer, \
-    PasswordResetRequestSerializer, PasswordResetConfirmSerializer, AnimeTitleSliderSerializer
+from .serializers import (
+    AnimeTitleListSerializer, AnimeTitleDetailSerializer, UserAnimeListSerializer,
+    ProfileSerializer, EpisodeHistorySerializer, RegisterSerializer,
+    PasswordChangeSerializer, PasswordResetRequestSerializer, PasswordResetConfirmSerializer,
+    AnimeTitleSliderSerializer, CustomTokenObtainPairSerializer)
 from myanime.telegram_client import send_message
 from django.conf import settings
 
 logger = logging.getLogger(__name__)
+
+
+class CustomTokenObtainPairView(TokenObtainPairView):
+    serializer_class = CustomTokenObtainPairSerializer
 
 # Create your views here.
 def send_subscription_confirmation(chat_id, anime):
