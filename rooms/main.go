@@ -4,12 +4,17 @@ import (
 	"encoding/json"
 	"log"
 	"net/http"
+	"os"
 
 	"github.com/coder/websocket"
 	"github.com/coder/websocket/wsjson"
 )
 
-func wsHandler(w http.ResponseWriter, r *http.Request) {
+type server struct {
+	jwtSecret []byte
+}
+
+func (s *server) wsHandler(w http.ResponseWriter, r *http.Request) {
 	c, err := websocket.Accept(w, r, &websocket.AcceptOptions{
 		OriginPatterns: []string{"localhost:*"},
 	})
@@ -17,6 +22,14 @@ func wsHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer c.CloseNow()
+
+	claims, err := s.authenticate(r.Context(), c)
+	if err != nil {
+		log.Printf("auth failed: %v", err)
+		_ = c.Close(websocket.StatusPolicyViolation, "unauthorized")
+		return
+	}
+	log.Printf("authenticated: %s (id=%s)", claims.Username, claims.UserID)
 
 	for {
 		var msg Message
@@ -53,9 +66,15 @@ func wsHandler(w http.ResponseWriter, r *http.Request) {
 }
 
 func main() {
-	http.HandleFunc("/ws/", wsHandler)
-	err := http.ListenAndServe(":8081", nil)
-	if err != nil {
-		log.Fatal(err)
+	secret := os.Getenv("JWT_SIGNING_KEY")
+	if secret == "" {
+		log.Fatal("JWT_SIGNING_KEY is required")
 	}
+
+	srv := &server{
+		jwtSecret: []byte(secret),
+	}
+
+	http.HandleFunc("/ws/", srv.wsHandler)
+	log.Fatal(http.ListenAndServe(":8081", nil))
 }
