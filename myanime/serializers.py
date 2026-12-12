@@ -9,6 +9,8 @@ from django.utils.text import Truncator
 from rest_framework import serializers
 from django.contrib.auth import get_user_model
 from django.contrib.auth.password_validation import validate_password as django_validate_password
+from rest_framework_simplejwt.serializers import TokenObtainPairSerializer
+
 from .models import AnimeTitle, Genre, Episode, Franchise, UserAnimeList, EpisodeHistory, Profile
 from django.core.exceptions import ValidationError as DjangoValidationError
 
@@ -321,3 +323,11 @@ class AnimeTitleSliderSerializer(serializers.ModelSerializer):
             return ""
         clean_text = strip_tags(obj.description).strip()
         return Truncator(clean_text).chars(300)
+
+
+class CustomTokenObtainPairSerializer(TokenObtainPairSerializer):
+    @classmethod
+    def get_token(cls, user):
+        token = super().get_token(user)
+        token['username'] = user.username
+        return token
